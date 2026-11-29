@@ -1,0 +1,16 @@
+# 构建产物
+/dist/
+/android/build/
+/android/app/build/
+*.keystore
+*.jks
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+*.log
+
+# Go
+/mctunnel
+/mctunnel.exe
