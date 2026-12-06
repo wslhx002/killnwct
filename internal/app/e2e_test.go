@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wslhx002/killnwct/internal/rules"
 	"github.com/wslhx002/killnwct/internal/ticket"
 )
 
@@ -30,11 +31,11 @@ func freeUDPPort(t *testing.T) int {
 	return c.LocalAddr().(*net.UDPAddr).Port
 }
 
-func startEchoServer(t *testing.T) (int, func()) {
+func startTCPEcho(t *testing.T) (int, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen echo: %v", err)
+		t.Fatalf("listen tcp echo: %v", err)
 	}
 	go func() {
 		for {
@@ -51,22 +52,43 @@ func startEchoServer(t *testing.T) (int, func()) {
 	return ln.Addr().(*net.TCPAddr).Port, func() { _ = ln.Close() }
 }
 
-// TestHostJoinEndToEnd 在本机回环上跑通完整的「邀请码交换 → 打洞 → TCP 隧道」链路。
-func TestHostJoinEndToEnd(t *testing.T) {
-	mcPort, closeMC := startEchoServer(t)
-	defer closeMC()
+func startUDPEcho(t *testing.T) (int, func()) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen udp echo: %v", err)
+	}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr).Port, func() { _ = pc.Close() }
+}
+
+func TestTCPAndUDPEndToEnd(t *testing.T) {
+	tcpPort, closeTCP := startTCPEcho(t)
+	defer closeTCP()
+	udpPort, closeUDP := startUDPEcho(t)
+	defer closeUDP()
 
 	hostUDP := freeUDPPort(t)
 	joinUDP := freeUDPPort(t)
-	joinTCP := freeTCPPort(t)
 
-	hostLog := NewRingLog(200)
+	hostLog := NewRingLog(300)
 	host := NewHostSession(HostConfig{
-		MCPort:    mcPort,
-		UDPPort:   hostUDP,
-		UseSTUN:   false,
-		AutoLAN:   false,
-		Advertise: []ticket.Candidate{{IP: net.IPv4(127, 0, 0, 1), Port: uint16(hostUDP)}},
+		App:     "E2E",
+		Rules:   []rules.Rule{{Proto: rules.TCP, Port: uint16(tcpPort)}, {Proto: rules.UDP, Port: uint16(udpPort)}},
+		UDPPort: hostUDP,
+		UseSTUN: false,
+		Advertise: []ticket.Candidate{
+			{IP: net.IPv4(127, 0, 0, 1), Port: uint16(hostUDP)},
+		},
 	}, hostLog)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
@@ -75,19 +97,17 @@ func TestHostJoinEndToEnd(t *testing.T) {
 		t.Fatalf("host start: %v\n%s", err, joinLines(hostLog.Lines()))
 	}
 	defer host.Stop()
-	if host.Offer() == "" {
-		t.Fatal("empty offer")
-	}
 
-	joinLog := NewRingLog(200)
+	joinLog := NewRingLog(300)
 	join := NewJoinSession(JoinConfig{
 		Offer:          host.Offer(),
-		LocalPort:      joinTCP,
 		Bind:           "127.0.0.1",
 		UDPPort:        joinUDP,
 		UseSTUN:        false,
 		ConnectTimeout: 15 * time.Second,
-		Advertise:      []ticket.Candidate{{IP: net.IPv4(127, 0, 0, 1), Port: uint16(joinUDP)}},
+		Advertise: []ticket.Candidate{
+			{IP: net.IPv4(127, 0, 0, 1), Port: uint16(joinUDP)},
+		},
 	}, joinLog)
 	if err := join.Start(ctx); err != nil {
 		t.Fatalf("join start: %v\n%s", err, joinLines(joinLog.Lines()))
@@ -97,26 +117,61 @@ func TestHostJoinEndToEnd(t *testing.T) {
 	if err := host.ApplyAnswer(join.Answer()); err != nil {
 		t.Fatalf("apply answer: %v", err)
 	}
-
 	waitConnected(t, host, join, 20*time.Second, hostLog, joinLog)
 
-	conn, err := net.DialTimeout("tcp", join.LocalAddr(), 5*time.Second)
-	if err != nil {
-		t.Fatalf("dial local: %v", err)
+	var tcpAddr, udpAddr string
+	for _, f := range join.Status().Forwards {
+		if !f.OK {
+			continue
+		}
+		switch f.Proto {
+		case "tcp":
+			tcpAddr = f.LocalAddr
+		case "udp":
+			udpAddr = f.LocalAddr
+		}
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if tcpAddr == "" || udpAddr == "" {
+		t.Fatalf("missing forwards: %+v", join.Status().Forwards)
+	}
 
-	msg := []byte("hello-mctunnel")
+	// TCP 回环
+	conn, err := net.DialTimeout("tcp", tcpAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp forward: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	msg := []byte("hello-lanlink")
 	if _, err := conn.Write(msg); err != nil {
-		t.Fatalf("write: %v", err)
+		t.Fatalf("tcp write: %v", err)
 	}
 	buf := make([]byte, len(msg))
 	if _, err := io.ReadFull(conn, buf); err != nil {
-		t.Fatalf("read echo: %v\nhost log:\n%s\njoin log:\n%s", err, joinLines(hostLog.Lines()), joinLines(joinLog.Lines()))
+		t.Fatalf("tcp read: %v\nhost:\n%s\njoin:\n%s", err, joinLines(hostLog.Lines()), joinLines(joinLog.Lines()))
 	}
 	if string(buf) != string(msg) {
-		t.Fatalf("echo mismatch: %q", buf)
+		t.Fatalf("tcp echo mismatch: %q", buf)
+	}
+	_ = conn.Close()
+
+	// UDP 回环
+	uc, err := net.DialTimeout("udp", udpAddr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial udp forward: %v", err)
+	}
+	defer uc.Close()
+	_ = uc.SetDeadline(time.Now().Add(10 * time.Second))
+	umsg := []byte("udp-lanlink")
+	if _, err := uc.Write(umsg); err != nil {
+		t.Fatalf("udp write: %v", err)
+	}
+	ubuf := make([]byte, 2048)
+	n, err := uc.Read(ubuf)
+	if err != nil {
+		t.Fatalf("udp read: %v\nhost:\n%s\njoin:\n%s", err, joinLines(hostLog.Lines()), joinLines(joinLog.Lines()))
+	}
+	if string(ubuf[:n]) != string(umsg) {
+		t.Fatalf("udp echo mismatch: %q", ubuf[:n])
 	}
 }
 
@@ -124,9 +179,7 @@ func waitConnected(t *testing.T, host *HostSession, join *JoinSession, timeout t
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		hs := host.Status()
-		js := join.Status()
-		if hs.Connected && js.Connected {
+		if host.Status().Connected && join.Status().Connected {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)

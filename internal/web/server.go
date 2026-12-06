@@ -18,6 +18,7 @@ import (
 
 	"github.com/wslhx002/killnwct/internal/app"
 	"github.com/wslhx002/killnwct/internal/mc"
+	"github.com/wslhx002/killnwct/internal/rules"
 )
 
 //go:embed assets/index.html
@@ -67,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/stop", s.handleStop)
 	mux.HandleFunc("/api/qr", s.handleQR)
 	mux.HandleFunc("/api/mc/status", s.handleMCStatus)
+	mux.HandleFunc("/api/presets", s.handlePresets)
 	return mux
 }
 
@@ -110,12 +112,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 type hostStartReq struct {
-	MCDir     string `json:"mcDir"`
-	MCPort    int    `json:"mcPort"`
-	AutoLAN   bool   `json:"autoLan"`
-	UDPPort   int    `json:"udpPort"`
-	Advertise string `json:"advertise"`
-	UseSTUN   *bool  `json:"useSTUN"`
+	Preset         string `json:"preset"`
+	TCPPorts       string `json:"tcpPorts"`
+	UDPPorts       string `json:"udpPorts"`
+	DiscoveryPorts string `json:"discoveryPorts"`
+	AppName        string `json:"appName"`
+	MCDir          string `json:"mcDir"`
+	MCPort         int    `json:"mcPort"`
+	AutoLAN        bool   `json:"autoLan"`
+	UDPPort        int    `json:"udpPort"`
+	Advertise      string `json:"advertise"`
+	UseSTUN        *bool  `json:"useSTUN"`
 }
 
 func (s *Server) handleHostStart(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +140,11 @@ func (s *Server) handleHostStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	rs, disc, appName, mcTargets, err := buildRules(req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	useSTUN := true
 	if req.UseSTUN != nil {
 		useSTUN = *req.UseSTUN
@@ -140,12 +152,16 @@ func (s *Server) handleHostStart(w http.ResponseWriter, r *http.Request) {
 
 	s.stopAll()
 	sess := app.NewHostSession(app.HostConfig{
-		MCDir:     strings.TrimSpace(req.MCDir),
-		MCPort:    req.MCPort,
-		AutoLAN:   req.AutoLAN,
-		UDPPort:   req.UDPPort,
-		Advertise: extra,
-		UseSTUN:   useSTUN,
+		App:              appName,
+		Rules:            rs,
+		Discovery:        disc,
+		MulticastTargets: mcTargets,
+		MCDir:            strings.TrimSpace(req.MCDir),
+		MCPort:           req.MCPort,
+		AutoLAN:          req.AutoLAN,
+		UDPPort:          req.UDPPort,
+		Advertise:        extra,
+		UseSTUN:          useSTUN,
 	}, s.log)
 	s.log.Printf("===== 创建房间 =====")
 	if err := sess.Start(context.Background()); err != nil {
@@ -156,6 +172,42 @@ func (s *Server) handleHostStart(w http.ResponseWriter, r *http.Request) {
 	s.host = sess
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, sess.Status())
+}
+
+func buildRules(req hostStartReq) ([]rules.Rule, []uint16, string, map[uint16][]string, error) {
+	rs, disc, appName, mcTargets, err := rules.Compose(
+		req.Preset, req.TCPPorts, req.UDPPorts, req.DiscoveryPorts, req.AppName)
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	if req.Preset == "minecraft-java" && req.MCPort > 0 {
+		for i := range rs {
+			if rs[i].Proto == rules.TCP {
+				rs[i].Port = uint16(req.MCPort)
+				break
+			}
+		}
+	}
+	return rs, disc, appName, mcTargets, nil
+}
+
+func (s *Server) handlePresets(w http.ResponseWriter, _ *http.Request) {
+	type presetDTO struct {
+		ID        string   `json:"id"`
+		Name      string   `json:"name"`
+		Category  string   `json:"category"`
+		Ports     []string `json:"ports"`
+		Discovery []uint16 `json:"discovery,omitempty"`
+		Note      string   `json:"note,omitempty"`
+	}
+	out := make([]presetDTO, 0, len(rules.Presets))
+	for _, p := range rules.Presets {
+		out = append(out, presetDTO{
+			ID: p.ID, Name: p.Name, Category: p.Category,
+			Ports: p.Ports, Discovery: p.Discovery, Note: p.Note,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type answerReq struct {
@@ -188,7 +240,6 @@ func (s *Server) handleHostAnswer(w http.ResponseWriter, r *http.Request) {
 
 type joinStartReq struct {
 	Offer     string `json:"offer"`
-	LocalPort int    `json:"localPort"`
 	LANBridge bool   `json:"lanBridge"`
 	Bind      string `json:"bind"`
 	UDPPort   int    `json:"udpPort"`
@@ -218,7 +269,6 @@ func (s *Server) handleJoinStart(w http.ResponseWriter, r *http.Request) {
 	s.stopAll()
 	sess := app.NewJoinSession(app.JoinConfig{
 		Offer:     req.Offer,
-		LocalPort: req.LocalPort,
 		Bind:      req.Bind,
 		LANBridge: req.LANBridge,
 		UDPPort:   req.UDPPort,

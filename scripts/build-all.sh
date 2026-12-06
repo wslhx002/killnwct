@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 交叉编译 MCTunnel 桌面 / Android(Termux) 二进制。
+# 交叉编译 LanLink 桌面 / Android(Termux) 二进制。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -12,7 +12,7 @@ build() {
   echo "==> $os/$arch"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
-    -o "$OUT/mctunnel-$os-$arch$ext" ./cmd/mctunnel
+    -o "$OUT/lanlink-$os-$arch$ext" ./cmd/lanlink
 }
 
 build linux   amd64

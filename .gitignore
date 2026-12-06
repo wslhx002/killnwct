@@ -12,5 +12,5 @@
 *.log
 
 # Go
-/mctunnel
-/mctunnel.exe
+/lanlink
+/lanlink.exe

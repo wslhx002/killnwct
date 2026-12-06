@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="theme-color" content="#0b0f0d" />
-<title>MCTunnel · 我的世界联机穿透</title>
+<title>LanLink · 通用局域网联机穿透</title>
 <style>
   :root {
     --bg: #0b0f0d;
@@ -61,12 +61,13 @@
   .card .sub { color: var(--muted); font-size: 12px; margin: 0 0 14px; }
   label.field { display: block; margin: 0 0 12px; }
   label.field span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-  input[type=text], input[type=number], textarea {
+  input[type=text], input[type=number], textarea, select {
     width: 100%; background: var(--panel-2); border: 1px solid var(--line);
     color: var(--text); border-radius: 10px; padding: 11px 12px; font-size: 14px;
     outline: none; transition: border-color .15s;
   }
-  input:focus, textarea:focus { border-color: var(--accent-dim); }
+  select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%; background-size: 5px 5px, 5px 5px; background-repeat: no-repeat; padding-right: 34px; }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent-dim); }
   textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
   .grid2 { display: grid; grid-template-columns: 1fr; gap: 0 12px; }
   @media (min-width: 620px) { .grid2 { grid-template-columns: 1fr 1fr; } }
@@ -109,6 +110,7 @@
     padding: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
     font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; color: var(--accent);
   }
+  .addr .txt { word-break: break-all; }
   .qr { display: grid; place-items: center; padding: 10px; background: #fff; border-radius: 12px; width: 190px; margin: 4px auto 14px; }
   .qr img { width: 170px; height: 170px; display: block; }
   .hint { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
@@ -119,7 +121,6 @@
     padding: 10px 12px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px;
     color: #a9c4b6; height: 190px; overflow: auto; white-space: pre-wrap; word-break: break-all;
   }
-  .log .muted { color: #5d7268; }
   .toast {
     position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(20px);
     background: #183023; color: var(--text); border: 1px solid var(--accent-dim);
@@ -130,18 +131,27 @@
   .toast.error { border-color: rgba(255,107,107,.5); color: #ffd0d0; }
   .hidden { display: none !important; }
   footer { text-align: center; color: #52645b; font-size: 11px; margin-top: 22px; }
-  .spin { animation: spin 1s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
   code.inline { background: #1b2a22; padding: 1px 6px; border-radius: 6px; font-size: 12px; color: var(--accent); }
+  .rulelist { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+  .rulelist span {
+    font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px;
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px;
+  }
+  table.forwards { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  table.forwards th, table.forwards td { text-align: left; padding: 7px 8px; font-size: 12px; border-bottom: 1px solid var(--line); }
+  table.forwards th { color: var(--muted); font-weight: 500; }
+  table.forwards td { font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all; }
+  table.forwards td.bad { color: var(--danger); }
+  .presetnote { font-size: 12px; color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">MCT</div>
+    <div class="logo">LL</div>
     <div>
-      <h1>MCTunnel</h1>
-      <p>我的世界 Java 版 · P2P 内网穿透联机</p>
+      <h1>LanLink</h1>
+      <p>通用局域网联机 · P2P 内网穿透</p>
     </div>
     <div class="badge" id="verBadge">P2P</div>
   </header>
@@ -154,22 +164,53 @@
   <!-- 创建房间表单 -->
   <section id="hostForm">
     <div class="card">
-      <h2>把本机世界开放给远方的朋友</h2>
-      <p class="sub">先在游戏里「对局域网开放」，或者填写专用服务器端口，然后生成邀请码。</p>
+      <h2>把本机服务开放给远方的朋友</h2>
+      <p class="sub">选一个游戏预设，或直接填写任意 TCP / UDP 端口，然后生成邀请码。</p>
+      <label class="field">
+        <span>游戏 / 应用预设</span>
+        <select id="hPreset" onchange="onPresetChange()"></select>
+      </label>
+      <div class="presetnote" id="hPresetNote">正在加载预设…</div>
       <div class="grid2">
         <label class="field">
-          <span>Minecraft 目录（可留空）</span>
-          <input type="text" id="hMcdir" placeholder="/path/to/.minecraft 或 C:\\...\\.minecraft" autocomplete="off" />
+          <span>额外 TCP 端口（可留空，支持 8080,7000-7002）</span>
+          <input type="text" id="hTcp" placeholder="例如 25565 或 8000-8010" autocomplete="off" />
         </label>
         <label class="field">
-          <span>游戏端口（留空自动检测）</span>
-          <input type="number" id="hMcport" placeholder="25565 / 自动" min="1" max="65535" />
+          <span>额外 UDP 端口（可留空）</span>
+          <input type="text" id="hUdpPorts" placeholder="例如 19132" autocomplete="off" />
         </label>
       </div>
-      <div class="checkrow">
-        <input type="checkbox" id="hAuto" checked />
-        <label for="hAuto">自动监听日志中「对局域网开放」的端口 <small>（推荐）</small></label>
+      <div class="grid2">
+        <label class="field">
+          <span>局域网发现端口（可留空）</span>
+          <input type="text" id="hDisc" placeholder="例如 4445" autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>房间名称（可留空）</span>
+          <input type="text" id="hApp" placeholder="自动使用预设名称" autocomplete="off" maxlength="48" />
+        </label>
       </div>
+
+      <div id="mcBox" class="hidden">
+        <div class="divider"></div>
+        <div class="grid2">
+          <label class="field">
+            <span>Minecraft 目录（可留空）</span>
+            <input type="text" id="hMcdir" placeholder="/path/to/.minecraft 或 C:\\...\\.minecraft" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>世界端口（留空自动检测）</span>
+            <input type="number" id="hMcport" placeholder="25565 / 自动" min="1" max="65535" />
+          </label>
+        </div>
+        <div class="checkrow">
+          <input type="checkbox" id="hAuto" checked />
+          <label for="hAuto">自动监听日志中「对局域网开放」的端口 <small>（推荐）</small></label>
+        </div>
+      </div>
+
+      <div class="divider"></div>
       <div class="grid2">
         <label class="field">
           <span>本地 UDP 端口（留空随机）</span>
@@ -192,32 +233,32 @@
   <!-- 加入房间表单 -->
   <section id="joinForm" class="hidden">
     <div class="card">
-      <h2>用朋友的邀请码进入世界</h2>
-      <p class="sub">粘贴房主发来的邀请码，生成本地服务器地址后，在游戏里添加即可。</p>
+      <h2>用朋友的邀请码进入房间</h2>
+      <p class="sub">粘贴房主发来的邀请码，生成本地服务器地址后，在游戏或应用里添加即可。</p>
       <label class="field">
         <span>房主邀请码</span>
-        <textarea id="jOffer" rows="4" placeholder="MCTB-XXXXXX-XXXXXX-..." spellcheck="false"></textarea>
+        <textarea id="jOffer" rows="4" placeholder="LNK2-XXXXXX-XXXXXX-..." spellcheck="false"></textarea>
       </label>
       <div class="grid2">
-        <label class="field">
-          <span>本地端口（留空从 25565 开始）</span>
-          <input type="number" id="jLocalport" placeholder="25565" min="1" max="65535" />
-        </label>
         <label class="field">
           <span>本地 UDP 端口（留空随机）</span>
           <input type="number" id="jUdp" placeholder="随机" min="1" max="65535" />
         </label>
+        <label class="field">
+          <span>手动公网地址（可选）</span>
+          <input type="text" id="jAdv" placeholder="1.2.3.4:5000" autocomplete="off" />
+        </label>
       </div>
       <div class="checkrow">
         <input type="checkbox" id="jLan" />
-        <label for="jLan">同一 WiFi 的朋友也能直接看到这个房间 <small>（会在局域网广播）</small></label>
+        <label for="jLan">同一 WiFi 的朋友也能直接看到这个房间 <small>（桥接局域网广播发现）</small></label>
       </div>
       <div class="checkrow">
         <input type="checkbox" id="jStun" checked />
         <label for="jStun">使用公共 STUN 探测公网地址</label>
       </div>
       <button class="primary" id="jStart" onclick="startJoin()">生成应答码并连接</button>
-      <p class="hint">生成后把<b>应答码</b>发回给房主，双方都粘贴后即可打通。</p>
+      <p class="hint">端口被占用时会自动顺延，下方会显示每个端口实际可用的本地地址。</p>
     </div>
   </section>
 
@@ -230,12 +271,12 @@
     <div class="log" id="logBox"></div>
   </div>
 
-  <footer>MCTunnel · 纯 P2P，无中转服务器 · 仅用于和朋友联机</footer>
+  <footer>LanLink · 纯 P2P，无中转服务器 · 仅用于和朋友联机</footer>
 </div>
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { mode: 'idle', tab: 'host', data: null, renderedMode: null, qrCache: {} };
+const S = { mode: 'idle', tab: 'host', data: null, renderKey: '', presets: [], presetMap: {} };
 
 function el(id) { return document.getElementById(id); }
 function esc(s) {
@@ -283,10 +324,58 @@ async function api(path, body) {
   return data;
 }
 
+async function loadPresets() {
+  try {
+    const list = await api('/api/presets');
+    S.presets = list || [];
+    S.presetMap = {};
+    const groups = {};
+    for (const p of S.presets) {
+      S.presetMap[p.id] = p;
+      (groups[p.category || '其他'] = groups[p.category || '其他'] || []).push(p);
+    }
+    const sel = el('hPreset');
+    let html = '';
+    for (const cat of Object.keys(groups)) {
+      html += `<optgroup label="${esc(cat)}">`;
+      for (const p of groups[cat]) html += `<option value="${esc(p.id)}">${esc(p.name)}</option>`;
+      html += '</optgroup>';
+    }
+    sel.innerHTML = html;
+    sel.value = 'minecraft-java';
+    onPresetChange();
+  } catch (e) {
+    el('hPresetNote').textContent = '预设加载失败：' + e.message;
+  }
+}
+
+function presetPortsText(p) {
+  const parts = [];
+  if (p.ports && p.ports.length) parts.push(p.ports.join('、'));
+  if (p.discovery && p.discovery.length) parts.push('发现端口 ' + p.discovery.join('、'));
+  return parts.join(' · ');
+}
+
+function onPresetChange() {
+  const id = el('hPreset').value;
+  const p = S.presetMap[id] || {};
+  const note = [];
+  if (p.note) note.push(esc(p.note));
+  const ports = presetPortsText(p);
+  if (ports) note.push('端口：<code class="inline">' + esc(ports) + '</code>');
+  el('hPresetNote').innerHTML = note.join('<br>') || '自定义端口';
+  el('mcBox').classList.toggle('hidden', id !== 'minecraft-java');
+}
+
 async function startHost() {
   el('hStart').disabled = true;
   try {
     await api('/api/host/start', {
+      preset: el('hPreset').value,
+      tcpPorts: el('hTcp').value.trim(),
+      udpPorts: el('hUdpPorts').value.trim(),
+      discoveryPorts: el('hDisc').value.trim(),
+      appName: el('hApp').value.trim(),
       mcDir: el('hMcdir').value.trim(),
       mcPort: numOrZero('hMcport'),
       autoLan: el('hAuto').checked,
@@ -307,9 +396,9 @@ async function startJoin() {
   try {
     await api('/api/join/start', {
       offer,
-      localPort: numOrZero('jLocalport'),
       lanBridge: el('jLan').checked,
       udpPort: numOrZero('jUdp'),
+      advertise: el('jAdv').value.trim(),
       useSTUN: el('jStun').checked
     });
     toast('应答码已生成，请发给房主');
@@ -330,7 +419,7 @@ async function applyAnswer() {
 
 async function stopAll() {
   try { await api('/api/stop', {}); toast('已停止'); } catch (e) { toast(e.message, true); }
-  S.renderedMode = null;
+  S.renderKey = '';
   await poll();
 }
 
@@ -343,11 +432,11 @@ async function testMC(addr) {
 }
 
 function statusPill(st) {
-  let cls = '', text = st || '未知';
+  let cls = '';
   const s = st || '';
   if (s.indexOf('已连接') >= 0) cls = 'ok';
   else if (s.indexOf('出错') >= 0 || s.indexOf('失败') >= 0 || s.indexOf('断开') >= 0) cls = 'err';
-  return `<span class="pill ${cls}"><span class="dot"></span>${esc(text)}</span>`;
+  return `<span class="pill ${cls}"><span class="dot"></span>${esc(s || '未知')}</span>`;
 }
 
 function qrImg(text, cls) {
@@ -355,14 +444,24 @@ function qrImg(text, cls) {
   return `<div class="qr"><img class="${cls}" src="/api/qr?text=${encodeURIComponent(text)}" alt="二维码" /></div>`;
 }
 
+function rulesHTML(list) {
+  if (!list || !list.length) return '<span>无</span>';
+  return list.map(r => `<span>${esc(r)}</span>`).join('');
+}
+
+function isMinecraft(name) {
+  return /minecraft/i.test(name || '');
+}
+
 function renderHost(h) {
   const offer = h.offer || '';
-  const port = h.mcPort || 0;
+  const port = h.primaryPort || 0;
   const portTxt = port ? String(port) : '等待游戏开放端口';
+  const mc = isMinecraft(h.app);
   return `
     <div class="card">
       <div class="statusline">
-        <h2 style="margin:0;font-size:15px">房间已创建</h2>
+        <h2 style="margin:0;font-size:15px">${esc(h.app || '房间')} · 已创建</h2>
         ${statusPill(h.state)}
       </div>
       ${h.error ? `<p class="hint" style="color:var(--danger)">${esc(h.error)}</p>` : ''}
@@ -372,11 +471,13 @@ function renderHost(h) {
         <textarea id="hOffer" rows="4" readonly>${esc(offer)}</textarea>
         <button class="ghost copy" onclick="copyFrom('hOffer')">复制</button>
       </div>
+      <div class="rulelist">${rulesHTML(h.rules)}</div>
       <div class="meta">
-        <div class="item"><div class="k">游戏端口</div><div class="v">${esc(portTxt)}</div></div>
+        <div class="item"><div class="k">主端口</div><div class="v">${esc(portTxt)}</div></div>
         <div class="item"><div class="k">公网地址</div><div class="v">${esc(h.public || '未探测到')}</div></div>
         <div class="item"><div class="k">本地 UDP 端口</div><div class="v">${esc(h.udpPort || '-')}</div></div>
-        <div class="item"><div class="k">世界名称</div><div class="v">${esc(h.motd || '-')}</div></div>
+        <div class="item"><div class="k">发现端口</div><div class="v">${esc((h.discovery || []).join('、') || '-')}</div></div>
+        ${h.motd ? `<div class="item"><div class="k">世界名称</div><div class="v">${esc(h.motd)}</div></div>` : ''}
       </div>
       <div class="divider"></div>
       <label class="field">
@@ -385,7 +486,7 @@ function renderHost(h) {
       </label>
       <div class="row">
         <button class="primary grow" onclick="applyAnswer()">开始打洞</button>
-        <button class="ghost" onclick="testMC('127.0.0.1:${port || 25565}')">测试本机</button>
+        ${mc ? `<button class="ghost" onclick="testMC('127.0.0.1:${port || 25565}')">测试本机</button>` : ''}
       </div>
       ${h.connected ? `<p class="hint">已连接对端：<code class="inline">${esc(h.peer)}</code></p>` : ''}
       <div class="divider"></div>
@@ -393,12 +494,22 @@ function renderHost(h) {
     </div>`;
 }
 
+function forwardRows(list) {
+  if (!list || !list.length) return '<tr><td colspan="3">暂无映射</td></tr>';
+  return list.map(f => `<tr>
+    <td>${esc(f.proto)}:${esc(f.hostPort)}</td>
+    <td>${esc(f.localAddr || '-')}</td>
+    <td class="${f.ok ? '' : 'bad'}">${f.ok ? '就绪' : esc(f.error || '失败')}</td>
+  </tr>`).join('');
+}
+
 function renderJoin(j) {
-  const addr = j.localAddr || '127.0.0.1:25565';
+  const addr = j.primaryAddr || '';
+  const mc = isMinecraft(j.app);
   return `
     <div class="card">
       <div class="statusline">
-        <h2 style="margin:0;font-size:15px">准备加入</h2>
+        <h2 style="margin:0;font-size:15px">${esc(j.app || '房间')} · 准备加入</h2>
         ${statusPill(j.state)}
       </div>
       ${j.error ? `<p class="hint" style="color:var(--danger)">${esc(j.error)}</p>` : ''}
@@ -408,21 +519,26 @@ function renderJoin(j) {
         <textarea id="jAnswer" rows="4" readonly>${esc(j.answer || '')}</textarea>
         <button class="ghost copy" onclick="copyFrom('jAnswer')">复制</button>
       </div>
-      <div class="addr">
-        <span id="localAddrText">${esc(addr)}</span>
-        <button class="ghost" style="min-height:0;padding:8px 12px" onclick="copyText('${esc(addr)}')">复制地址</button>
+      ${addr ? `<div class="addr">
+        <span class="txt">${esc(addr)}</span>
+        <button class="ghost" style="min-height:0;padding:8px 12px" onclick="copyText('${esc(addr)}')">复制</button>
       </div>
-      <p class="hint">打开 Minecraft → 多人游戏 → 添加服务器，地址填 <b>${esc(addr)}</b>。</p>
+      <p class="hint">在游戏 / 应用中连接 <b>${esc(addr)}</b>${mc ? '（Minecraft：多人游戏 → 添加服务器）' : ''}。</p>` : `<p class="hint">等待房主端口就绪…</p>`}
+      <table class="forwards">
+        <thead><tr><th>房主端口</th><th>本地地址</th><th>状态</th></tr></thead>
+        <tbody>${forwardRows(j.forwards)}</tbody>
+      </table>
       <div class="meta">
         <div class="item"><div class="k">连接状态</div><div class="v">${j.connected ? '已打通' : '等待房主'}</div></div>
         <div class="item"><div class="k">对端地址</div><div class="v">${esc(j.peer || '-')}</div></div>
         <div class="item"><div class="k">公网地址</div><div class="v">${esc(j.public || '未探测到')}</div></div>
         <div class="item"><div class="k">局域网广播</div><div class="v">${j.lanBridge ? '已开启' : '关闭'}${j.lanBridgeError ? '（失败）' : ''}</div></div>
+        ${j.motd ? `<div class="item"><div class="k">世界名称</div><div class="v">${esc(j.motd)}</div></div>` : ''}
       </div>
       ${j.lanBridgeError ? `<p class="hint" style="color:var(--warn)">广播桥：${esc(j.lanBridgeError)}</p>` : ''}
       <div class="divider"></div>
       <div class="row">
-        <button class="ghost grow" onclick="testMC('${esc(addr)}')">测试连接</button>
+        ${mc && addr ? `<button class="ghost grow" onclick="testMC('${esc(addr)}')">测试连接</button>` : ''}
         <button class="danger" onclick="stopAll()">断开</button>
       </div>
     </div>`;
@@ -439,16 +555,12 @@ function render(s) {
   el('joinForm').classList.toggle('hidden', !idle || S.tab !== 'join');
 
   const area = el('statusArea');
-  const sig = s.mode === 'host' && s.host
-    ? ['host', s.host.state, s.host.connected, s.host.error, s.host.offer, s.host.mcPort, s.host.answerApplied].join('|')
-    : s.mode === 'join' && s.join
-      ? ['join', s.join.state, s.join.connected, s.join.error, s.join.answer, s.join.localAddr, s.join.lanBridge].join('|')
-      : 'idle';
+  const sig = JSON.stringify(s.mode === 'host' ? s.host : s.mode === 'join' ? s.join : 'idle');
 
-  // 正在输入应答码时不要重建 DOM，避免丢失焦点。
+  // 正在输入应答码时只更新状态标签，避免重建 DOM 丢失焦点。
   const focusedAnswer = document.activeElement && document.activeElement.id === 'hAnswer';
   if (sig !== S.renderKey) {
-    if (focusedAnswer && S.renderKey && sig.split('|')[0] === 'host') {
+    if (focusedAnswer && S.mode === 'host' && s.host) {
       const pill = area.querySelector('.statusline .pill');
       if (pill) pill.outerHTML = statusPill(s.host.state);
     } else {
@@ -486,6 +598,7 @@ async function poll() {
 }
 
 switchTab('host');
+loadPresets();
 poll();
 setInterval(poll, 1000);
 </script>

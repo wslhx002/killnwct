@@ -3,26 +3,36 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
 
 	"github.com/wslhx002/killnwct/internal/mc"
 	"github.com/wslhx002/killnwct/internal/p2p"
+	"github.com/wslhx002/killnwct/internal/rules"
 	"github.com/wslhx002/killnwct/internal/ticket"
 )
 
 // HostConfig 是创建房间（房主端）的配置。
 type HostConfig struct {
-	// MCDir 是 .minecraft 目录或包含 logs/latest.log 的目录。
+	// App 是展示用的应用/游戏名称。
+	App string
+	// Rules 是房主希望开放的 TCP / UDP 端口。
+	Rules []rules.Rule
+	// Discovery 是需要做局域网发现广播桥的 UDP 端口。
+	Discovery []uint16
+	// MulticastTargets 是发现端口额外的组播目标（来自预设）。
+	MulticastTargets map[uint16][]string
+	// MCDir 是 .minecraft 目录或包含 logs/latest.log 的目录（Minecraft 自动检测用）。
 	MCDir string
-	// MCPort 是 Minecraft 监听端口；0 表示自动检测。
+	// MCPort 是 Minecraft 端口覆盖值；0 表示使用规则端口。
 	MCPort int
 	// AutoLAN 为 true 时监听日志自动获取「对局域网开放」的端口。
 	AutoLAN bool
@@ -47,7 +57,10 @@ type HostStatus struct {
 	AnswerApplied bool     `json:"answerApplied"`
 	Connected     bool     `json:"connected"`
 	Peer          string   `json:"peer,omitempty"`
-	MCPort        int      `json:"mcPort"`
+	App           string   `json:"app"`
+	Rules         []string `json:"rules"`
+	Discovery     []uint16 `json:"discovery,omitempty"`
+	PrimaryPort   int      `json:"primaryPort"`
 	MOTD          string   `json:"motd,omitempty"`
 	Public        string   `json:"public,omitempty"`
 	UDPPort       int      `json:"udpPort"`
@@ -72,9 +85,12 @@ type HostSession struct {
 	udpPort       int
 	stunErr       string
 	candidates    []string
+	app           string
+	rules         []rules.Rule
+	discovery     []uint16
 	tk            *ticket.Ticket
-
-	mcPort int32
+	portMap       map[uint16]uint16
+	relay         *udpRelay
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -88,33 +104,46 @@ func NewHostSession(cfg HostConfig, log *RingLog) *HostSession {
 	if cfg.TTL <= 0 {
 		cfg.TTL = ticket.DefaultTTL
 	}
-	return &HostSession{cfg: cfg, log: log, state: "初始化"}
+	return &HostSession{cfg: cfg, log: log, state: "初始化", portMap: map[uint16]uint16{}}
 }
 
 // Start 收集候选地址并生成 Offer 邀请码。
 func (h *HostSession) Start(parent context.Context) error {
+	rs := rules.Dedup(h.cfg.Rules)
+	if len(rs) == 0 {
+		return errors.New("没有配置任何转发端口")
+	}
+	if len(rs) > rules.MaxRules {
+		return fmt.Errorf("转发端口过多（最多 %d 条）", rules.MaxRules)
+	}
+	appName := strings.TrimSpace(h.cfg.App)
+	if appName == "" {
+		appName = "LanLink"
+	}
+
 	h.mu.Lock()
 	h.ctx, h.cancel = context.WithCancel(parent)
 	ctx := h.ctx
-	mcPort := h.cfg.MCPort
-	mcDir := h.cfg.MCDir
-	autoLAN := h.cfg.AutoLAN
+	h.rules = rs
+	h.app = appName
+	h.discovery = append([]uint16(nil), h.cfg.Discovery...)
 	h.mu.Unlock()
 
-	if autoLAN && mcDir != "" {
-		logPath := logPathOf(mcDir)
+	basePort := rules.PrimaryPort(rs)
+	if h.cfg.AutoLAN && h.cfg.MCDir != "" {
+		logPath := logPathOf(h.cfg.MCDir)
 		if p := mc.FindLANPortInLog(logPath); p > 0 {
-			mcPort = p
-			h.log.Printf("从日志中检测到 Minecraft 端口: %d", p)
+			h.setOverride(basePort, uint16(p))
+			h.log.Printf("从日志中检测到 Minecraft 端口：%d", p)
 		} else {
 			h.log.Printf("暂未检测到「对局域网开放」的端口，将在你开放局域网后自动识别")
 		}
 		go mc.WatchLANPort(ctx, logPath, func(p int) {
-			h.setMCPort(p)
-			h.log.Printf("检测到 Minecraft 局域网端口: %d", p)
+			h.setOverride(basePort, uint16(p))
+			h.log.Printf("检测到 Minecraft 局域网端口：%d", p)
+			h.refreshMOTD(p)
 		})
 	}
-	h.setMCPort(mcPort)
 
 	sock, err := p2p.OpenSocket(h.cfg.UDPPort)
 	if err != nil {
@@ -128,10 +157,9 @@ func (h *HostSession) Start(parent context.Context) error {
 
 	h.log.Printf("正在收集候选地址（本地 UDP 端口 %d）…", sock.Port())
 	gathered := p2p.Gather(ctx, sock, p2p.GatherOptions{
-		UseSTUN:         h.cfg.UseSTUN,
-		STUNServers:     h.cfg.STUNServers,
-		Extra:           h.cfg.Advertise,
-		IncludeLoopback: false,
+		UseSTUN:     h.cfg.UseSTUN,
+		STUNServers: h.cfg.STUNServers,
+		Extra:       h.cfg.Advertise,
 	})
 	if gathered.STUNError != "" {
 		h.log.Printf("STUN 探测失败：%s（仍会尝试局域网 / IPv6 直连）", gathered.STUNError)
@@ -149,13 +177,14 @@ func (h *HostSession) Start(parent context.Context) error {
 	}
 
 	motd := ""
-	if mcPort > 0 {
-		if w, ok := findLANWorld(ctx, mcPort); ok {
+	actualPrimary := int(h.resolvePort(basePort))
+	if actualPrimary > 0 {
+		if w, ok := findLANWorld(ctx, actualPrimary); ok {
 			motd = w
 		}
 	}
 	if motd == "" {
-		motd = "Minecraft World"
+		motd = appName
 	}
 
 	tk, err := ticket.New(ticket.KindOffer, h.cfg.TTL)
@@ -163,7 +192,9 @@ func (h *HostSession) Start(parent context.Context) error {
 		h.fail(err)
 		return err
 	}
-	tk.MCPort = uint16(mcPort)
+	tk.App = appName
+	tk.Rules = rs
+	tk.Discovery = h.cfg.Discovery
 	tk.MOTD = sanitizeMOTD(motd)
 	tk.Candidates = gathered.Candidates
 
@@ -179,6 +210,7 @@ func (h *HostSession) Start(parent context.Context) error {
 	}
 	h.mu.Unlock()
 
+	h.log.Printf("已创建房间：%s，端口 %s", appName, rules.Summary(rs))
 	return nil
 }
 
@@ -246,6 +278,12 @@ func (h *HostSession) acceptLoop(host *p2p.Host, peers []ticket.Candidate) {
 		h.mu.Unlock()
 		h.log.Printf("P2P 连接已建立：%s", conn.RemoteAddr())
 
+		relay := newUDPRelay(conn, h.ctx, h.log, h.discoveryTargets)
+		h.mu.Lock()
+		h.relay = relay
+		h.mu.Unlock()
+		go relay.run()
+
 		for {
 			st, err := conn.AcceptStream(h.ctx)
 			if err != nil {
@@ -254,8 +292,10 @@ func (h *HostSession) acceptLoop(host *p2p.Host, peers []ticket.Candidate) {
 			go h.serveStream(st)
 		}
 
+		relay.close()
 		h.mu.Lock()
 		h.connected = false
+		h.relay = nil
 		if h.ctx.Err() == nil {
 			h.state = "连接已断开，等待重连…"
 		}
@@ -268,21 +308,73 @@ func (h *HostSession) acceptLoop(host *p2p.Host, peers []ticket.Candidate) {
 }
 
 func (h *HostSession) serveStream(st *quic.Stream) {
-	port := int(atomic.LoadInt32(&h.mcPort))
-	if port == 0 {
-		h.log.Printf("收到连接，但尚未检测到 Minecraft 端口，请先「对局域网开放」或填写端口")
+	_ = st.SetReadDeadline(time.Now().Add(6 * time.Second))
+	hdr := make([]byte, tcpHeaderLen)
+	if _, err := io.ReadFull(st, hdr); err != nil {
 		_ = st.Close()
 		return
 	}
-	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
+	port, ok := parseTCPHeader(hdr)
+	if !ok {
+		_ = st.Close()
+		return
+	}
+	_ = st.SetReadDeadline(time.Time{})
+
+	target := h.resolvePort(port)
+	targetAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(target)))
+	conn, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
 	if err != nil {
-		h.log.Printf("连接本地 Minecraft %s 失败：%v", target, err)
+		h.log.Printf("连接本地 TCP %s 失败：%v", targetAddr, err)
 		_ = st.Close()
 		return
 	}
-	h.log.Printf("接入一个玩家连接 → 127.0.0.1:%d", port)
+	h.log.Printf("接入一个 TCP 连接 → 127.0.0.1:%d", target)
 	p2p.Splice(st, conn)
+}
+
+// resolvePort 把邀请码里的端口映射为实际的本地端口。
+func (h *HostSession) resolvePort(port uint16) uint16 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if v, ok := h.portMap[port]; ok {
+		return v
+	}
+	return port
+}
+
+func (h *HostSession) setOverride(base, actual uint16) {
+	if base == 0 || actual == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.portMap[base] = actual
+	h.mu.Unlock()
+}
+
+func (h *HostSession) refreshMOTD(port int) {
+	if w, ok := findLANWorld(h.ctx, port); ok {
+		h.mu.Lock()
+		h.motd = sanitizeMOTD(w)
+		h.mu.Unlock()
+	}
+}
+
+func (h *HostSession) discoveryTargets(port uint16) []string {
+	h.mu.Lock()
+	custom, ok := h.cfg.MulticastTargets[port]
+	h.mu.Unlock()
+	if ok && len(custom) > 0 {
+		out := []string{fmt.Sprintf("255.255.255.255:%d", port)}
+		for _, m := range custom {
+			if !strings.Contains(m, ":") {
+				m = m + ":" + strconv.Itoa(int(port))
+			}
+			out = append(out, m)
+		}
+		return out
+	}
+	return rules.TargetsFor(port)
 }
 
 // Stop 停止房主会话。
@@ -292,12 +384,16 @@ func (h *HostSession) Stop() {
 	conn := h.conn
 	host := h.host
 	sock := h.sock
+	relay := h.relay
 	h.connected = false
 	h.state = "已停止"
 	h.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if relay != nil {
+		relay.close()
 	}
 	if conn != nil {
 		_ = conn.CloseWithError(0, "session stopped")
@@ -314,6 +410,14 @@ func (h *HostSession) Stop() {
 func (h *HostSession) Status() HostStatus {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	ruleStrs := make([]string, 0, len(h.rules))
+	for _, r := range h.rules {
+		ruleStrs = append(ruleStrs, r.String())
+	}
+	primary := int(rules.PrimaryPort(h.rules))
+	if v, ok := h.portMap[uint16(primary)]; ok && primary > 0 {
+		primary = int(v)
+	}
 	return HostStatus{
 		Mode:          "host",
 		State:         h.state,
@@ -322,17 +426,16 @@ func (h *HostSession) Status() HostStatus {
 		AnswerApplied: h.answerApplied,
 		Connected:     h.connected,
 		Peer:          h.peer,
-		MCPort:        int(atomic.LoadInt32(&h.mcPort)),
+		App:           h.app,
+		Rules:         ruleStrs,
+		Discovery:     append([]uint16(nil), h.discovery...),
+		PrimaryPort:   primary,
 		MOTD:          h.motd,
 		Public:        h.public,
 		UDPPort:       h.udpPort,
 		Candidates:    append([]string(nil), h.candidates...),
 		STUNError:     h.stunErr,
 	}
-}
-
-func (h *HostSession) setMCPort(p int) {
-	atomic.StoreInt32(&h.mcPort, int32(p))
 }
 
 func (h *HostSession) fail(err error) {
@@ -355,7 +458,7 @@ func sanitizeMOTD(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.TrimSpace(s)
 	if s == "" {
-		s = "Minecraft World"
+		s = "LanLink"
 	}
 	return s
 }

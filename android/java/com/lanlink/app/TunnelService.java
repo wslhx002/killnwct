@@ -1,4 +1,4 @@
-package com.mctunnel.app;
+package com.lanlink.app;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -18,8 +18,8 @@ import java.io.InputStreamReader;
  * 前台服务：托管内嵌的 Go 内核进程，保证熄屏 / 切后台后穿透不中断。
  */
 public class TunnelService extends Service {
-    private static final String TAG = "MCTunnel";
-    private static final String CHANNEL_ID = "mctunnel";
+    private static final String TAG = "LanLink";
+    private static final String CHANNEL_ID = "lanlink";
     private static final int NOTIFICATION_ID = 1001;
 
     private Process process;
@@ -40,8 +40,8 @@ public class TunnelService extends Service {
         Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        builder.setContentTitle("MCTunnel 正在运行")
-                .setContentText("我的世界联机穿透已就绪")
+        builder.setContentTitle("LanLink 正在运行")
+                .setContentText("局域网联机穿透已就绪")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setOngoing(true);
         startForeground(NOTIFICATION_ID, builder.build());
@@ -54,7 +54,7 @@ public class TunnelService extends Service {
 
     private void startKernel() {
         try {
-            File binary = new File(getApplicationInfo().nativeLibraryDir, "libmctunnel.so");
+            File binary = new File(getApplicationInfo().nativeLibraryDir, "liblanlink.so");
             // 某些设备需要显式赋予执行权限。
             //noinspection ResultOfMethodCallIgnored
             binary.setExecutable(true);
@@ -80,7 +80,7 @@ public class TunnelService extends Service {
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) {
                 NotificationChannel channel = new NotificationChannel(
-                        CHANNEL_ID, "MCTunnel", NotificationManager.IMPORTANCE_LOW);
+                        CHANNEL_ID, "LanLink", NotificationManager.IMPORTANCE_LOW);
                 channel.setDescription("联机穿透运行状态");
                 nm.createNotificationChannel(channel);
             }

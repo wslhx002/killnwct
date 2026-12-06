@@ -1,4 +1,4 @@
-package com.mctunnel.app;
+package com.lanlink.app;
 
 import android.app.Activity;
 import android.content.Context;
@@ -83,7 +83,7 @@ public class MainActivity extends Activity {
             if (wm == null) {
                 return;
             }
-            multicastLock = wm.createMulticastLock("mctunnel");
+            multicastLock = wm.createMulticastLock("lanlink");
             multicastLock.setReferenceCounted(false);
             multicastLock.acquire();
         } catch (Exception ignored) {

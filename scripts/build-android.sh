@@ -24,10 +24,10 @@ if [ ! -f "$ANDROID_JAR" ]; then
   exit 1
 fi
 
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 OUT="${OUT:-dist}"
 BUILD="android/build"
-APK="$OUT/mctunnel-$VERSION.apk"
+APK="$OUT/lanlink-$VERSION.apk"
 
 # d8 8.x 无法处理 JDK 22+ 生成的 class 文件（内部 NPE），因此强制使用 JDK 17~21。
 find_jdk() {
@@ -57,7 +57,7 @@ mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/lib/arm64-v8a" "$OUT"
 echo "==> [1/7] 编译 Android arm64 内核"
 CGO_ENABLED=0 GOOS=android GOARCH=arm64 \
   go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
-  -o "$BUILD/lib/arm64-v8a/libmctunnel.so" ./cmd/mctunnel
+  -o "$BUILD/lib/arm64-v8a/liblanlink.so" ./cmd/lanlink
 
 echo "==> [2/7] aapt2 link（生成基础 APK 与 R.java）"
 "$BT/aapt2" link \

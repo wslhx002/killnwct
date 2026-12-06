@@ -1,12 +1,11 @@
-// Package ticket 实现 MCTunnel 房间邀请码的编解码。
+// Package ticket 实现 LanLink 房间邀请码的编解码。
 //
-// 邀请码由「房间随机的 16 字节密钥 + 8 字节会话号 + 有效期 + 候选地址列表」组成，
-// 使用 Base32（无填充）编码，并按 6 个字符一组插入 "-" 方便人眼抄写与二维码识别。
-// 为了避免两边还需要额外的信令服务器，邀请采用 Offer / Answer 两段式：
+// 邀请码由「随机密钥 + 会话号 + 有效期 + 应用名 + 转发规则 + 发现端口 + 候选地址」
+// 组成，使用 Base32 编码并按 6 个字符分组，适合复制粘贴与二维码。
+//
+// 建立连接需要两段码（无中转服务器时交换双方的 NAT 端点）：
 //
 //	房主 --Offer--> 加入者 --Answer--> 房主
-//
-// 两段码里都携带同一份 Secret/Session，最终用于 QUIC 之上的 HMAC 双向认证。
 package ticket
 
 import (
@@ -20,20 +19,22 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wslhx002/killnwct/internal/rules"
 )
 
 const (
-	// Version 是当前邀请码的格式版本。
-	Version byte = 1
-	// magic 是邀请码的固定前缀，防止把任意 Base32 文本当成邀请码。
-	magic = "MCT"
-	// MaxCandidates 限制候选地址数量，避免邀请码过长。
+	// Version 是当前邀请码格式版本。
+	Version byte = 2
+	// magic 是邀请码固定前缀。
+	magic = "LNK"
+	// MaxCandidates 限制候选地址数量。
 	MaxCandidates = 32
 	// DefaultTTL 是邀请码默认有效期。
 	DefaultTTL = 10 * time.Minute
 )
 
-// Kind 区分邀请码是 Offer（房主发出）还是 Answer（加入者回传）。
+// Kind 区分 Offer 与 Answer。
 type Kind byte
 
 const (
@@ -58,7 +59,7 @@ func (c Candidate) String() string {
 	return net.JoinHostPort(c.IP.String(), strconv.Itoa(int(c.Port)))
 }
 
-// UDPAddr 返回 net.UDPAddr 形式，便于直接拨号。
+// UDPAddr 返回 net.UDPAddr 形式。
 func (c Candidate) UDPAddr() *net.UDPAddr {
 	return &net.UDPAddr{IP: c.IP, Port: int(c.Port)}
 }
@@ -69,7 +70,9 @@ type Ticket struct {
 	Session    [8]byte
 	Secret     [16]byte
 	Expiry     time.Time
-	MCPort     uint16
+	App        string
+	Rules      []rules.Rule
+	Discovery  []uint16
 	MOTD       string
 	Candidates []Candidate
 }
@@ -94,7 +97,7 @@ func (t *Ticket) Valid() bool {
 	return time.Now().Before(t.Expiry.Add(60 * time.Second))
 }
 
-// ValidFor 返回剩余有效期。
+// Remaining 返回剩余有效期。
 func (t *Ticket) Remaining() time.Duration {
 	return time.Until(t.Expiry)
 }
@@ -108,7 +111,7 @@ var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // Encode 把邀请码编码为便于分享的字符串。
 func (t *Ticket) Encode() string {
-	buf := make([]byte, 0, 128)
+	buf := make([]byte, 0, 160)
 	buf = append(buf, magic...)
 	buf = append(buf, Version, byte(t.Kind))
 	buf = append(buf, t.Session[:]...)
@@ -118,9 +121,37 @@ func (t *Ticket) Encode() string {
 	binary.BigEndian.PutUint32(u32[:], uint32(t.Expiry.Unix()))
 	buf = append(buf, u32[:]...)
 
+	app := []byte(t.App)
+	if len(app) > 64 {
+		app = app[:64]
+	}
+	buf = append(buf, byte(len(app)))
+	buf = append(buf, app...)
+
+	rs := rules.Dedup(t.Rules)
+	if len(rs) > rules.MaxRules {
+		rs = rs[:rules.MaxRules]
+	}
 	var u16 [2]byte
-	binary.BigEndian.PutUint16(u16[:], t.MCPort)
-	buf = append(buf, u16[:]...)
+	buf = append(buf, byte(len(rs)))
+	for _, r := range rs {
+		proto := byte(rules.TCP)
+		if r.Proto == rules.UDP {
+			proto = byte(rules.UDP)
+		}
+		buf = append(buf, proto)
+		binary.BigEndian.PutUint16(u16[:], r.Port)
+		buf = append(buf, u16[:]...)
+	}
+
+	if len(t.Discovery) > rules.MaxRules {
+		t.Discovery = t.Discovery[:rules.MaxRules]
+	}
+	buf = append(buf, byte(len(t.Discovery)))
+	for _, p := range t.Discovery {
+		binary.BigEndian.PutUint16(u16[:], p)
+		buf = append(buf, u16[:]...)
+	}
 
 	motd := []byte(t.MOTD)
 	if len(motd) > 200 {
@@ -172,13 +203,16 @@ func Decode(code string) (*Ticket, error) {
 	if err != nil {
 		return nil, fmt.Errorf("邀请码格式错误: %w", err)
 	}
-	if len(raw) < len(magic)+1+1+8+16+4+2+1+1+4 {
+	if len(raw) < len(magic)+2+8+16+4+1+1+1+1+4 {
 		return nil, errors.New("邀请码内容不完整")
 	}
 	if string(raw[:len(magic)]) != magic {
-		return nil, errors.New("这不是 MCTunnel 邀请码")
+		return nil, errors.New("这不是 LanLink 邀请码")
 	}
 	if raw[3] != Version {
+		if raw[3] == 1 {
+			return nil, errors.New("这是 v0.1 旧版邀请码，请双方升级到 v0.2.0 或更高版本")
+		}
 		return nil, fmt.Errorf("邀请码版本不支持: %d", raw[3])
 	}
 
@@ -195,9 +229,49 @@ func Decode(code string) (*Ticket, error) {
 	off += 16
 	t.Expiry = time.Unix(int64(binary.BigEndian.Uint32(body[off:off+4])), 0)
 	off += 4
-	t.MCPort = binary.BigEndian.Uint16(body[off : off+2])
-	off += 2
 
+	appLen := int(body[off])
+	off++
+	if off+appLen > len(body) {
+		return nil, errors.New("邀请码应用名段损坏")
+	}
+	t.App = string(body[off : off+appLen])
+	off += appLen
+
+	if off >= len(body) {
+		return nil, errors.New("邀请码缺少规则段")
+	}
+	nRules := int(body[off])
+	off++
+	for i := 0; i < nRules; i++ {
+		if off+3 > len(body) {
+			return nil, errors.New("邀请码规则段损坏")
+		}
+		proto := rules.TCP
+		if rules.Proto(body[off]) == rules.UDP {
+			proto = rules.UDP
+		}
+		port := binary.BigEndian.Uint16(body[off+1 : off+3])
+		off += 3
+		t.Rules = append(t.Rules, rules.Rule{Proto: proto, Port: port})
+	}
+
+	if off >= len(body) {
+		return nil, errors.New("邀请码缺少发现端口段")
+	}
+	nDisc := int(body[off])
+	off++
+	for i := 0; i < nDisc; i++ {
+		if off+2 > len(body) {
+			return nil, errors.New("邀请码发现端口损坏")
+		}
+		t.Discovery = append(t.Discovery, binary.BigEndian.Uint16(body[off:off+2]))
+		off += 2
+	}
+
+	if off >= len(body) {
+		return nil, errors.New("邀请码缺少 MOTD 段")
+	}
 	motdLen := int(body[off])
 	off++
 	if off+motdLen > len(body) {
@@ -250,10 +324,13 @@ func Decode(code string) (*Ticket, error) {
 	if len(t.Candidates) == 0 {
 		return nil, errors.New("邀请码不包含可用地址")
 	}
+	if len(t.Rules) == 0 {
+		return nil, errors.New("邀请码不包含任何转发规则")
+	}
 	return t, nil
 }
 
-// group 每 6 个字符插入一个 "-"，方便阅读与分块复制。
+// group 每 6 个字符插入一个 "-"。
 func group(s string) string {
 	var sb strings.Builder
 	for i, r := range s {

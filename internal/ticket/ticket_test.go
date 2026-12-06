@@ -4,6 +4,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/wslhx002/killnwct/internal/rules"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -11,16 +13,18 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk.MCPort = 25565
+	tk.App = "泰拉瑞亚"
+	tk.Rules = []rules.Rule{
+		{Proto: rules.TCP, Port: 7777},
+		{Proto: rules.UDP, Port: 27015},
+	}
+	tk.Discovery = []uint16{4445}
 	tk.MOTD = "测试世界"
 	tk.Candidates = []Candidate{
 		{IP: []byte{192, 168, 1, 10}, Port: 5000},
 		{IP: net.ParseIP("2001:db8::1"), Port: 5000},
 	}
 	code := tk.Encode()
-	if len(code) == 0 {
-		t.Fatal("empty code")
-	}
 	got, err := Decode(code)
 	if err != nil {
 		t.Fatalf("decode: %v", err)
@@ -31,8 +35,14 @@ func TestRoundTrip(t *testing.T) {
 	if got.Secret != tk.Secret || got.Session != tk.Session {
 		t.Fatal("secret/session mismatch")
 	}
-	if got.MCPort != tk.MCPort || got.MOTD != tk.MOTD {
-		t.Fatalf("meta mismatch: %d %q", got.MCPort, got.MOTD)
+	if got.App != tk.App || got.MOTD != tk.MOTD {
+		t.Fatalf("meta mismatch: %q %q", got.App, got.MOTD)
+	}
+	if len(got.Rules) != 2 || got.Rules[0].String() != "tcp:7777" || got.Rules[1].String() != "udp:27015" {
+		t.Fatalf("rules = %+v", got.Rules)
+	}
+	if len(got.Discovery) != 1 || got.Discovery[0] != 4445 {
+		t.Fatalf("discovery = %+v", got.Discovery)
 	}
 	if len(got.Candidates) != 2 {
 		t.Fatalf("candidates = %d", len(got.Candidates))
@@ -47,32 +57,28 @@ func TestRoundTrip(t *testing.T) {
 
 func TestDecodeWithNoise(t *testing.T) {
 	tk, _ := New(KindAnswer, time.Minute)
+	tk.Rules = []rules.Rule{{Proto: rules.TCP, Port: 25565}}
 	tk.Candidates = []Candidate{{IP: []byte{10, 0, 0, 1}, Port: 1234}}
-	code := tk.Encode()
-
-	// 模拟用户复制时带上的空格、换行、小写。
-	messy := "  " + lower(code) + "\n"
-	if _, err := Decode(messy); err != nil {
+	if _, err := Decode("  " + lower(tk.Encode()) + "\n"); err != nil {
 		t.Fatalf("decode messy: %v", err)
 	}
 }
 
 func TestDecodeRejectsExpired(t *testing.T) {
 	tk, _ := New(KindOffer, time.Second)
+	tk.Rules = []rules.Rule{{Proto: rules.TCP, Port: 25565}}
 	tk.Candidates = []Candidate{{IP: []byte{10, 0, 0, 1}, Port: 1234}}
 	tk.Expiry = time.Now().Add(-2 * time.Minute)
-	code := tk.Encode()
-	if _, err := Decode(code); err == nil {
+	if _, err := Decode(tk.Encode()); err == nil {
 		t.Fatal("expected expired error")
 	}
 }
 
 func TestDecodeRejectsCorrupt(t *testing.T) {
 	tk, _ := New(KindOffer, time.Minute)
+	tk.Rules = []rules.Rule{{Proto: rules.TCP, Port: 25565}}
 	tk.Candidates = []Candidate{{IP: []byte{10, 0, 0, 1}, Port: 1234}}
-	code := tk.Encode()
-	// 改掉一个字符。
-	b := []byte(code)
+	b := []byte(tk.Encode())
 	for i := range b {
 		if b[i] >= 'A' && b[i] < 'Z' {
 			b[i]++
@@ -81,6 +87,14 @@ func TestDecodeRejectsCorrupt(t *testing.T) {
 	}
 	if _, err := Decode(string(b)); err == nil {
 		t.Fatal("expected checksum error")
+	}
+}
+
+func TestDecodeRequiresRules(t *testing.T) {
+	tk, _ := New(KindOffer, time.Minute)
+	tk.Candidates = []Candidate{{IP: []byte{10, 0, 0, 1}, Port: 1234}}
+	if _, err := Decode(tk.Encode()); err == nil {
+		t.Fatal("expected missing rules error")
 	}
 }
 

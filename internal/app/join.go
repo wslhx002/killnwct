@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -12,8 +11,8 @@ import (
 
 	"github.com/quic-go/quic-go"
 
-	"github.com/wslhx002/killnwct/internal/mc"
 	"github.com/wslhx002/killnwct/internal/p2p"
+	"github.com/wslhx002/killnwct/internal/rules"
 	"github.com/wslhx002/killnwct/internal/ticket"
 )
 
@@ -21,11 +20,9 @@ import (
 type JoinConfig struct {
 	// Offer 是房主发来的邀请码。
 	Offer string
-	// LocalPort 是本地监听端口；0 表示从 25565 开始自动寻找。
-	LocalPort int
-	// Bind 是本地监听地址；局域网共享时使用 0.0.0.0。
+	// Bind 是本地 TCP 监听地址；局域网共享时使用 0.0.0.0。
 	Bind string
-	// LANBridge 为 true 时在同局域网广播该房间。
+	// LANBridge 为 true 时启用局域网发现广播桥。
 	LANBridge bool
 	// UDPPort 是打洞使用的本地 UDP 端口，0 表示随机。
 	UDPPort int
@@ -39,23 +36,35 @@ type JoinConfig struct {
 	ConnectTimeout time.Duration
 }
 
+// ForwardStatus 描述一条本地映射。
+type ForwardStatus struct {
+	Proto     string `json:"proto"`
+	HostPort  int    `json:"hostPort"`
+	LocalAddr string `json:"localAddr"`
+	OK        bool   `json:"ok"`
+	Error     string `json:"error,omitempty"`
+}
+
 // JoinStatus 是加入端的可序列化状态。
 type JoinStatus struct {
-	Mode           string   `json:"mode"`
-	State          string   `json:"state"`
-	Error          string   `json:"error,omitempty"`
-	Answer         string   `json:"answer,omitempty"`
-	Connected      bool     `json:"connected"`
-	Peer           string   `json:"peer,omitempty"`
-	LocalAddr      string   `json:"localAddr,omitempty"`
-	MCPort         int      `json:"mcPort"`
-	MOTD           string   `json:"motd,omitempty"`
-	Public         string   `json:"public,omitempty"`
-	UDPPort        int      `json:"udpPort"`
-	Candidates     []string `json:"candidates,omitempty"`
-	STUNError      string   `json:"stunError,omitempty"`
-	LanBridge      bool     `json:"lanBridge"`
-	LanBridgeError string   `json:"lanBridgeError,omitempty"`
+	Mode           string          `json:"mode"`
+	State          string          `json:"state"`
+	Error          string          `json:"error,omitempty"`
+	Answer         string          `json:"answer,omitempty"`
+	Connected      bool            `json:"connected"`
+	Peer           string          `json:"peer,omitempty"`
+	App            string          `json:"app"`
+	MOTD           string          `json:"motd,omitempty"`
+	PrimaryAddr    string          `json:"primaryAddr,omitempty"`
+	Rules          []string        `json:"rules"`
+	Discovery      []uint16        `json:"discovery,omitempty"`
+	Forwards       []ForwardStatus `json:"forwards"`
+	Public         string          `json:"public,omitempty"`
+	UDPPort        int             `json:"udpPort"`
+	Candidates     []string        `json:"candidates,omitempty"`
+	STUNError      string          `json:"stunError,omitempty"`
+	LanBridge      bool            `json:"lanBridge"`
+	LanBridgeError string          `json:"lanBridgeError,omitempty"`
 }
 
 // JoinSession 表示一次「加入房间」会话。
@@ -63,30 +72,33 @@ type JoinSession struct {
 	cfg JoinConfig
 	log *RingLog
 
-	mu         sync.Mutex
-	state      string
-	errMsg     string
-	answer     string
-	connected  bool
-	peer       string
-	motd       string
-	public     string
-	stunErr    string
-	lanErr     string
-	localAddr  string
-	localPort  int
-	udpPort    int
-	candidates []string
-	lanOn      bool
-	offer      *ticket.Ticket
+	mu          sync.Mutex
+	state       string
+	errMsg      string
+	answer      string
+	connected   bool
+	peer        string
+	app         string
+	motd        string
+	public      string
+	stunErr     string
+	lanErr      string
+	primaryAddr string
+	udpPort     int
+	candidates  []string
+	rules       []rules.Rule
+	discovery   []uint16
+	forwards    []ForwardStatus
+	lanOn       bool
+	offer       *ticket.Ticket
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	sock   *p2p.Socket
 	client *p2p.Client
 	conn   *quic.Conn
-	ln     net.Listener
-	bridge io.Closer
+	lns    []net.Listener
+	udp    *udpJoin
 }
 
 // NewJoinSession 创建加入会话。
@@ -111,7 +123,10 @@ func (j *JoinSession) Start(parent context.Context) error {
 	j.ctx, j.cancel = context.WithCancel(parent)
 	ctx := j.ctx
 	j.offer = offer
+	j.app = offer.App
 	j.motd = offer.MOTD
+	j.rules = offer.Rules
+	j.discovery = offer.Discovery
 	j.mu.Unlock()
 
 	sock, err := p2p.OpenSocket(j.cfg.UDPPort)
@@ -126,10 +141,9 @@ func (j *JoinSession) Start(parent context.Context) error {
 
 	j.log.Printf("正在收集候选地址（本地 UDP 端口 %d）…", sock.Port())
 	gathered := p2p.Gather(ctx, sock, p2p.GatherOptions{
-		UseSTUN:         j.cfg.UseSTUN,
-		STUNServers:     j.cfg.STUNServers,
-		Extra:           j.cfg.Advertise,
-		IncludeLoopback: false,
+		UseSTUN:     j.cfg.UseSTUN,
+		STUNServers: j.cfg.STUNServers,
+		Extra:       j.cfg.Advertise,
 	})
 	if gathered.STUNError != "" {
 		j.log.Printf("STUN 探测失败：%s（仍会尝试局域网 / IPv6 直连）", gathered.STUNError)
@@ -151,27 +165,111 @@ func (j *JoinSession) Start(parent context.Context) error {
 			bind = "127.0.0.1"
 		}
 	}
-	ln, port, err := listenLocal(bind, j.cfg.LocalPort)
-	if err != nil {
-		j.fail(err)
-		return err
-	}
-	j.mu.Lock()
-	j.ln = ln
-	j.localPort = port
-	j.localAddr = net.JoinHostPort(bind, strconv.Itoa(port))
+	displayHost := bind
 	if bind == "0.0.0.0" || bind == "::" {
-		j.localAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		displayHost = "127.0.0.1"
 	}
-	j.mu.Unlock()
-	j.log.Printf("本地入口已就绪：%s", j.LocalAddr())
+
+	uj := newUDPJoin(ctx, j.log)
+	j.udp = uj
+	udpBound := map[uint16]bool{}
+	var forwards []ForwardStatus
+
+	for _, r := range offer.Rules {
+		switch r.Proto {
+		case rules.TCP:
+			ln, port, err := listenLocal(bind, int(r.Port))
+			if err != nil {
+				forwards = append(forwards, ForwardStatus{
+					Proto: "tcp", HostPort: int(r.Port), OK: false, Error: err.Error(),
+				})
+				j.log.Printf("TCP 端口 %d 映射失败：%v", r.Port, err)
+				continue
+			}
+			addr := net.JoinHostPort(displayHost, strconv.Itoa(port))
+			forwards = append(forwards, ForwardStatus{
+				Proto: "tcp", HostPort: int(r.Port), LocalAddr: addr, OK: true,
+			})
+			j.mu.Lock()
+			j.lns = append(j.lns, ln)
+			j.mu.Unlock()
+			go j.acceptTCP(ln, r.Port)
+		case rules.UDP:
+			port, err := uj.addSocket(r.Port, int(r.Port), false, false)
+			if err != nil {
+				forwards = append(forwards, ForwardStatus{
+					Proto: "udp", HostPort: int(r.Port), OK: false, Error: err.Error(),
+				})
+				j.log.Printf("UDP 端口 %d 映射失败：%v", r.Port, err)
+				continue
+			}
+			udpBound[r.Port] = true
+			addr := net.JoinHostPort(displayHost, strconv.Itoa(port))
+			forwards = append(forwards, ForwardStatus{
+				Proto: "udp", HostPort: int(r.Port), LocalAddr: addr, OK: true,
+			})
+		}
+	}
+
+	lanOn := false
+	if j.cfg.LANBridge && len(offer.Discovery) > 0 {
+		for _, dp := range offer.Discovery {
+			if udpBound[dp] {
+				uj.markDiscovery(dp)
+				lanOn = true
+				forwards = append(forwards, ForwardStatus{
+					Proto: "discovery", HostPort: int(dp),
+					LocalAddr: net.JoinHostPort(displayHost, strconv.Itoa(int(dp))), OK: true,
+				})
+				continue
+			}
+			port, err := uj.addSocket(dp, int(dp), true, true)
+			if err != nil {
+				j.mu.Lock()
+				j.lanErr = err.Error()
+				j.mu.Unlock()
+				j.log.Printf("局域网发现端口 %d 启用失败：%v", dp, err)
+				forwards = append(forwards, ForwardStatus{
+					Proto: "discovery", HostPort: int(dp), OK: false, Error: err.Error(),
+				})
+				continue
+			}
+			lanOn = true
+			forwards = append(forwards, ForwardStatus{
+				Proto: "discovery", HostPort: int(dp),
+				LocalAddr: net.JoinHostPort(displayHost, strconv.Itoa(port)), OK: true,
+			})
+		}
+		if lanOn {
+			j.log.Printf("已开启局域网发现广播桥，同一 WiFi 的玩家可在游戏局域网列表中看到房间")
+		}
+	}
+	go uj.receive()
+
+	primary := ""
+	for _, f := range forwards {
+		if f.OK && f.Proto == "tcp" {
+			primary = f.LocalAddr
+			break
+		}
+	}
+	if primary == "" {
+		for _, f := range forwards {
+			if f.OK && f.Proto == "udp" {
+				primary = f.LocalAddr
+				break
+			}
+		}
+	}
 
 	answer := &ticket.Ticket{
 		Kind:       ticket.KindAnswer,
 		Session:    offer.Session,
 		Secret:     offer.Secret,
 		Expiry:     time.Now().Add(10 * time.Minute),
-		MCPort:     uint16(port),
+		App:        offer.App,
+		Rules:      offer.Rules,
+		Discovery:  offer.Discovery,
 		MOTD:       offer.MOTD,
 		Candidates: gathered.Candidates,
 	}
@@ -180,39 +278,29 @@ func (j *JoinSession) Start(parent context.Context) error {
 	j.public = gathered.Public
 	j.stunErr = gathered.STUNError
 	j.state = "等待房主粘贴应答码并开始打洞"
+	j.forwards = forwards
+	j.primaryAddr = primary
+	j.lanOn = lanOn
 	for _, c := range gathered.Candidates {
 		j.candidates = append(j.candidates, c.String())
 	}
 	j.mu.Unlock()
 
-	if j.cfg.LANBridge {
-		bridge, err := mc.StartLANBridge(ctx, port, offer.MOTD)
-		if err != nil {
-			j.mu.Lock()
-			j.lanErr = err.Error()
-			j.lanOn = false
-			j.mu.Unlock()
-			j.log.Printf("局域网广播桥启动失败：%v（本地 127.0.0.1 仍可用）", err)
-		} else {
-			j.mu.Lock()
-			j.bridge = bridge
-			j.lanOn = true
-			j.mu.Unlock()
-			j.log.Printf("已开启局域网广播桥：同一 WiFi 的玩家可在「多人游戏」中直接看到房间")
+	for _, f := range forwards {
+		if f.OK {
+			j.log.Printf("本地映射 %s:%d → %s", f.Proto, f.HostPort, f.LocalAddr)
 		}
 	}
 
 	j.client = p2p.NewClient(sock, offer.Secret, offer.Session)
 	go j.dialLoop()
-	go j.acceptLoop(ln)
 	return nil
 }
 
 func listenLocal(bind string, want int) (net.Listener, int, error) {
 	startPort := want
-	auto := want <= 0
-	if auto {
-		startPort = 25565
+	if startPort <= 0 {
+		startPort = 20000
 	}
 	var lastErr error
 	for p := startPort; p <= startPort+50; p++ {
@@ -224,9 +312,6 @@ func listenLocal(bind string, want int) (net.Listener, int, error) {
 			return ln, p, nil
 		}
 		lastErr = err
-		if !auto {
-			break
-		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可用端口")
@@ -258,17 +343,22 @@ func (j *JoinSession) dialLoop() {
 			continue
 		}
 
+		j.udp.setConn(conn)
 		j.mu.Lock()
 		j.conn = conn
 		j.connected = true
 		j.peer = conn.RemoteAddr().String()
 		j.state = "已连接"
+		primary := j.primaryAddr
 		j.mu.Unlock()
 		j.log.Printf("P2P 连接已建立：%s", conn.RemoteAddr())
-		j.log.Printf("现在打开 Minecraft，添加服务器 %s 即可进入", j.LocalAddr())
+		if primary != "" {
+			j.log.Printf("现在打开游戏，连接地址 %s 即可加入", primary)
+		}
 
 		<-conn.Context().Done()
 
+		j.udp.setConn(nil)
 		j.mu.Lock()
 		j.connected = false
 		j.conn = nil
@@ -288,20 +378,20 @@ func (j *JoinSession) dialLoop() {
 	}
 }
 
-func (j *JoinSession) acceptLoop(ln net.Listener) {
+func (j *JoinSession) acceptTCP(ln net.Listener, hostPort uint16) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go j.handleLocal(c)
+		go j.handleTCP(c, hostPort)
 	}
 }
 
-func (j *JoinSession) handleLocal(c net.Conn) {
+func (j *JoinSession) handleTCP(c net.Conn, hostPort uint16) {
 	conn := j.waitConn(20 * time.Second)
 	if conn == nil {
-		j.log.Printf("有玩家连接到达，但 P2P 通道尚未建立，已断开")
+		j.log.Printf("有连接到达（tcp:%d），但 P2P 通道尚未建立，已断开", hostPort)
 		_ = c.Close()
 		return
 	}
@@ -311,7 +401,12 @@ func (j *JoinSession) handleLocal(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	j.log.Printf("正在把玩家转发到房主…")
+	if _, err := st.Write(tcpHeader(hostPort)); err != nil {
+		_ = st.Close()
+		_ = c.Close()
+		return
+	}
+	j.log.Printf("正在把 TCP 玩家转发到房主（端口 %d）…", hostPort)
 	p2p.Splice(c, st)
 }
 
@@ -333,11 +428,11 @@ func (j *JoinSession) waitConn(timeout time.Duration) *quic.Conn {
 	return nil
 }
 
-// LocalAddr 返回本地 Minecraft 应填写的地址。
+// LocalAddr 返回主入口地址。
 func (j *JoinSession) LocalAddr() string {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.localAddr
+	return j.primaryAddr
 }
 
 // Answer 返回应答码。
@@ -354,8 +449,8 @@ func (j *JoinSession) Stop() {
 	conn := j.conn
 	client := j.client
 	sock := j.sock
-	ln := j.ln
-	bridge := j.bridge
+	lns := append([]net.Listener(nil), j.lns...)
+	udp := j.udp
 	j.connected = false
 	j.state = "已停止"
 	j.mu.Unlock()
@@ -363,11 +458,11 @@ func (j *JoinSession) Stop() {
 	if cancel != nil {
 		cancel()
 	}
-	if ln != nil {
+	for _, ln := range lns {
 		_ = ln.Close()
 	}
-	if bridge != nil {
-		_ = bridge.Close()
+	if udp != nil {
+		udp.close()
 	}
 	if conn != nil {
 		_ = conn.CloseWithError(0, "session stopped")
@@ -384,6 +479,11 @@ func (j *JoinSession) Stop() {
 func (j *JoinSession) Status() JoinStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	ruleStrs := make([]string, 0, len(j.rules))
+	for _, r := range j.rules {
+		ruleStrs = append(ruleStrs, r.String())
+	}
+	forwards := append([]ForwardStatus(nil), j.forwards...)
 	return JoinStatus{
 		Mode:           "join",
 		State:          j.state,
@@ -391,9 +491,12 @@ func (j *JoinSession) Status() JoinStatus {
 		Answer:         j.answer,
 		Connected:      j.connected,
 		Peer:           j.peer,
-		LocalAddr:      j.localAddr,
-		MCPort:         j.localPort,
+		App:            j.app,
 		MOTD:           j.motd,
+		PrimaryAddr:    j.primaryAddr,
+		Rules:          ruleStrs,
+		Discovery:      append([]uint16(nil), j.discovery...),
+		Forwards:       forwards,
 		Public:         j.public,
 		UDPPort:        j.udpPort,
 		Candidates:     append([]string(nil), j.candidates...),

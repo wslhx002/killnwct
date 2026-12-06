@@ -34,7 +34,7 @@ import (
 	"github.com/wslhx002/killnwct/internal/ticket"
 )
 
-const alpn = "mctunnel/1"
+const alpn = "lanlink/1"
 
 var errAuth = errors.New("对端身份校验失败（邀请码不匹配或已过期）")
 
@@ -89,7 +89,7 @@ func tlsConfig() *tls.Config {
 		// 连接本身由 QUIC/TLS 1.3 加密；身份由邀请码派生的 HMAC 校验，
 		// 因此这里不做证书链校验。
 		InsecureSkipVerify: true,
-		ServerName:         "mctunnel",
+		ServerName:         "lanlink",
 		NextProtos:         []string{alpn},
 		MinVersion:         tls.VersionTLS13,
 	}
@@ -104,12 +104,12 @@ func serverTLSConfig() (*tls.Config, error) {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: "mctunnel"},
+		Subject:      pkix.Name{CommonName: "lanlink"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"mctunnel"},
+		DNSNames:     []string{"lanlink"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -130,17 +130,18 @@ func quicConfig() *quic.Config {
 		HandshakeIdleTimeout:  8 * time.Second,
 		MaxIncomingStreams:    256,
 		MaxIncomingUniStreams: 16,
+		EnableDatagrams:       true,
 	}
 }
 
 func authMAC(secret [16]byte, session [8]byte) []byte {
 	m := hmac.New(sha256.New, secret[:])
-	m.Write([]byte("mctunnel-auth-v1"))
+	m.Write([]byte("lanlink-auth-v1"))
 	m.Write(session[:])
 	return m.Sum(nil)
 }
 
-// Host 是主动监听的一方（运行着 Minecraft 服务端 / 已开放局域网的那台机器）。
+// Host 是主动监听的一方（运行着游戏服务端 / 已开放局域网的那台机器）。
 type Host struct {
 	sock    *Socket
 	tr      *quic.Transport
