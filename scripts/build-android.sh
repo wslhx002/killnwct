@@ -24,7 +24,7 @@ if [ ! -f "$ANDROID_JAR" ]; then
   exit 1
 fi
 
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.2.1}"
 OUT="${OUT:-dist}"
 BUILD="android/build"
 APK="$OUT/lanlink-$VERSION.apk"

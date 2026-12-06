@@ -16,11 +16,18 @@ import (
 
 // DefaultServers 是默认使用的公共 STUN 服务器列表。
 // 这些服务器只用于发现自己的公网地址，不参与任何数据转发。
+//
+// 优先使用 IP 字面量：Android 上内嵌的 Go 进程无法使用系统 DNS
+// （/etc/resolv.conf 不可用，查询会落到 127.0.0.1:53 被拒绝），
+// 直接写 IP 才能保证 STUN 可用；域名作为后备，供普通桌面环境使用。
 var DefaultServers = []string{
-	"stun.cloudflare.com:3478",
-	"stun.l.google.com:19302",
-	"stun1.l.google.com:19302",
+	"111.206.174.2:3478",   // 小米 STUN
+	"106.55.99.228:3478",   // 腾讯 STUN
+	"74.125.250.129:19302", // Google STUN
+	"162.159.207.0:3478",   // Cloudflare STUN
 	"stun.miwifi.com:3478",
+	"stun.l.google.com:19302",
+	"stun.cloudflare.com:3478",
 }
 
 const (

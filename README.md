@@ -58,7 +58,7 @@ lanlink-windows-amd64.exe ui
 lanlink ui --addr 0.0.0.0:8765
 ```
 
-**Android**：安装 `release/lanlink-0.2.0.apk`，打开后就是同一个控制台（原生 WebView + 前台服务，切后台不中断）。
+**Android**：安装 `release/lanlink-0.2.1.apk`，打开后就是同一个控制台（原生 WebView + 前台服务，切后台不中断）。
 
 ### 方式二：命令行
 
@@ -161,14 +161,14 @@ lanlink version
 ./scripts/build-all.sh
 
 # Android APK（需要 Android SDK + JDK 17~21）
-ANDROID_HOME=/path/to/android-sdk VERSION=0.2.0 ./scripts/build-android.sh
+ANDROID_HOME=/path/to/android-sdk VERSION=0.2.1 ./scripts/build-android.sh
 ```
 
 产物：
 
 - `dist/lanlink-<os>-<arch>`：各平台可执行文件
 - `dist/lanlink-<version>.apk`：Android 安装包
-- `release/lanlink-0.2.0.apk`：仓库内预构建的 Android 安装包
+- `release/lanlink-0.2.1.apk`：仓库内预构建的 Android 安装包
 
 ### Android 构建说明
 

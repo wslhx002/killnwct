@@ -66,6 +66,27 @@ func Gather(ctx context.Context, sock *Socket, opts GatherOptions) Gathered {
 	port := sock.Port()
 	ipv6Cap := sock.SupportsIPv6()
 
+	// 先通过「连接一个外部地址」获取默认出口 IP。UDP connect 只做路由选择、
+	// 不发送任何报文，因此不需要 DNS，也不依赖网卡枚举——这一点在 Android
+	// 上尤其重要（内嵌进程枚举网卡可能为空）。
+	if ip := outboundIP("udp4", "223.5.5.5:53"); ip != nil && ip.To4() != nil {
+		key := ip.String()
+		if !contains(g.LocalIPv4, key) {
+			g.LocalIPv4 = append(g.LocalIPv4, key)
+		}
+		add(ip, port)
+	}
+	if ipv6Cap {
+		if ip := outboundIP("udp6", "[2400:3200::1]:53"); ip != nil && ip.To4() == nil &&
+			ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() {
+			key := ip.String()
+			if !contains(g.LocalIPv6, key) {
+				g.LocalIPv6 = append(g.LocalIPv6, key)
+			}
+			add(ip, port)
+		}
+	}
+
 	ifaces, _ := net.Interfaces()
 	for _, ifi := range ifaces {
 		if ifi.Flags&net.FlagUp == 0 {
@@ -110,6 +131,22 @@ func Gather(ctx context.Context, sock *Socket, opts GatherOptions) Gathered {
 	}
 
 	return g
+}
+
+// outboundIP 返回访问 dst 时使用的本机源地址，不实际发送报文。
+func outboundIP(network, dst string) net.IP {
+	conn, err := net.Dial(network, dst)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	switch addr := conn.LocalAddr().(type) {
+	case *net.UDPAddr:
+		return addr.IP
+	case *net.TCPAddr:
+		return addr.IP
+	}
+	return nil
 }
 
 func contains(list []string, v string) bool {
