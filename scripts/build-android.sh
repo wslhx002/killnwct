@@ -93,7 +93,8 @@ echo "==> [6/7] zipalign"
 "$BT/zipalign" -f -p 4 "$BUILD/unsigned.apk" "$BUILD/aligned.apk"
 
 echo "==> [7/7] 签名"
-KS="$BUILD/debug.keystore"
+# 使用仓库内固定位置的调试签名密钥，保证后续版本可以直接覆盖安装。
+KS="$ROOT/android/debug.keystore"
 if [ ! -f "$KS" ]; then
   "$JDK/bin/keytool" -genkeypair -keystore "$KS" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \

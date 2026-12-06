@@ -4,6 +4,7 @@
 /android/app/build/
 *.keystore
 *.jks
+!/android/debug.keystore
 
 # 编辑器 / 系统
 .idea/
